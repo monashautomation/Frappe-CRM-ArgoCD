@@ -1,4 +1,6 @@
-# TLS terminates at the Cloudflare Tunnel (same as the other apps), so no cert-manager here.
+# Its own certificate, like every Monash Automation app (platform docs/standards/deploying-an-app.md),
+# so it is also served correctly when reached without Cloudflare (e.g. on the lab network).
+# An IngressRoute can't ask cert-manager for one by annotation, so the Certificate is declared here.
 # Deliberately no authentik-global-auth middleware: Frappe does its own OIDC login, and
 # forward auth in front of it would break the OAuth callback and API calls.
 #
@@ -37,6 +39,8 @@ metadata:
 spec:
   entryPoints:
     - websecure
+  tls:
+    secretName: frappe-crm-tls
   routes:
     - match: Host(`crm.monashautomation.com`) && PathPrefix(`/api/method/crm.api.invite_by_email`)
       kind: Rule
@@ -63,3 +67,14 @@ spec:
         - name: frappe-crm-nginx
           port: 80
           scheme: http
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: frappe-crm
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  secretName: frappe-crm-tls
+  dnsNames: [crm.monashautomation.com]
+  issuerRef: { name: letsencrypt-prod, kind: ClusterIssuer }
