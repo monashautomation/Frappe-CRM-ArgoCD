@@ -5,6 +5,7 @@ resources:
   - configmap.yaml
   - pvc.yaml
   - mariadb.yaml
+  - cronjob-backup.yaml
   - redis.yaml
   - bootstrap-job.yaml
   - frappe.yaml

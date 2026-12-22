@@ -1,0 +1,102 @@
+# Nightly dump of the CRM's database, plus its site settings and uploaded files, to its own volume,
+# 14 days kept. The settings (site_config.json) hold the key that decrypts saved passwords: a
+# database restored without it loses them.
+# Same TrueNAS as the live data, so this covers a bad upgrade or a mistake, not losing the NAS.
+# The volume stays if Argo CD stops managing it; deleting the namespace deletes it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: frappe-crm-backups
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: nfs-client
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: frappe-crm-backup
+spec:
+  schedule: "30 3 * * *"
+  timeZone: Australia/Melbourne
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: frappe-crm-backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000 # owns the site files
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: mariadb:11.8
+              command:
+                - bash
+                - -c
+                - |
+                  set -euo pipefail
+                  umask 077
+                  rm -f /backup/*.part
+                  day="$(date +%Y-%m-%d)"
+                  # Frappe names its database itself, so back up every one that isn't MariaDB's own.
+                  mapfile -t dbs < <(mariadb --host="$DB_HOST" --user=root -N -e "SELECT schema_name FROM information_schema.schemata
+                    WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema')")
+                  [ "${#dbs[@]}" -gt 0 ] || { echo "No CRM database found" >&2; exit 1; }
+                  mariadb-dump --host="$DB_HOST" --user=root --single-transaction --quick --routines --triggers --hex-blob \
+                    --databases "${dbs[@]}" | gzip > "/backup/crm-$day.sql.gz.part"
+                  # The last line of a finished dump: missing means it was cut off.
+                  gzip -dc "/backup/crm-$day.sql.gz.part" | tail -n 1 | grep -q 'Dump completed'
+                  tar -C /sites --exclude='./*/private/backups' --exclude='./*/logs' --exclude='./assets' \
+                    -czf "/backup/crm-files-$day.tar.gz.part" .
+                  mv "/backup/crm-$day.sql.gz.part" "/backup/crm-$day.sql.gz"
+                  mv "/backup/crm-files-$day.tar.gz.part" "/backup/crm-files-$day.tar.gz"
+                  find /backup -maxdepth 1 -name 'crm-*.gz' -mtime +14 -delete
+                  ls -l /backup
+              env:
+                - name: DB_HOST
+                  value: frappe-crm-mariadb
+                - name: MYSQL_PWD
+                  valueFrom:
+                    secretKeyRef:
+                      name: frappe-crm-mariadb-secrets
+                      key: MARIADB_ROOT_PASSWORD
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  memory: 512Mi
+              volumeMounts:
+                - name: sites
+                  mountPath: /sites
+                  readOnly: true
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            - name: sites
+              persistentVolumeClaim:
+                claimName: frappe-crm-sites
+            - name: backup
+              persistentVolumeClaim:
+                claimName: frappe-crm-backups
